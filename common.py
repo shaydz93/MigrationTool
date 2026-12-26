@@ -11,6 +11,8 @@ import json
 import logging
 import platform
 import hashlib
+import stat
+import uuid
 from datetime import datetime
 from pathlib import Path
 from tkinter import END
@@ -59,10 +61,11 @@ def setup_logging(logs_dir, log_prefix="migration"):
     
     return log_path
 
-def create_log_function(text_widget=None, root=None):
+def create_log_function(text_widget=None, root=None, persist=True):
     """Create a log function that writes to both logging and GUI"""
     def log(msg, level="info"):
-        getattr(logging, level)(msg)
+        if persist:
+            getattr(logging, level)(msg)
         if text_widget:
             text_widget.config(state="normal")
             text_widget.insert(END, msg + "\n")
@@ -73,48 +76,76 @@ def create_log_function(text_widget=None, root=None):
     return log
 
 # --- File Operations ---
-def is_newer_or_different(src: Path, dest: Path) -> bool:
-    """Check if source file is newer or different than destination"""
-    if not dest.exists():
-        return True
-    try:
-        src_stat = src.stat()
-        dest_stat = dest.stat()
-        return src_stat.st_mtime > dest_stat.st_mtime or src_stat.st_size != dest_stat.st_size
-    except:
-        return True
-
-def sync_copy(src: Path, dest: Path, log_func=None):
-    """Sync copy with logging support"""
-    if not is_newer_or_different(src, dest):
-        return
-    
-    if log_func:
-        log_func(f"Sync: {src.name}")
-    
-    dest.parent.mkdir(exist_ok=True, parents=True)
-    try:
-        if src.is_dir():
-            if dest.exists():
-                shutil.rmtree(dest)
-            shutil.copytree(src, dest, symlinks=True)
-        else:
-            shutil.copy2(src, dest)
-    except Exception as e:
-        if log_func:
-            log_func(f"Copy failed {src} -> {dest}: {e}", "error")
-
 def calculate_sha256(file_path, chunk_size=1 << 20):
-    """Calculate SHA-256 hash of a file in chunks"""
-    h = hashlib.sha256()
+    digest = hashlib.sha256()
+    with open(file_path, 'rb') as stream:
+        while chunk := stream.read(chunk_size):
+            digest.update(chunk)
+    return digest.hexdigest()
+def checked_directory(path):
+    info = path.lstat()
+    if (stat.S_ISLNK(info.st_mode) or
+            getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError(f"Links and junctions are not supported: {path}")
+    if stat.S_ISDIR(info.st_mode):
+        return True
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Not a regular file: {path}")
+    return False
+def manifest(root):
+    entries = {}
+    def visit(path):
+        key = path.relative_to(root).as_posix()
+        if checked_directory(path):
+            entries[key] = None
+            for child in path.iterdir():
+                visit(child)
+        else:
+            entries[key] = (path.stat().st_size, calculate_sha256(path))
+    visit(root)
+    return entries
+def validate_copy(src, dest):
+    source, target = src.resolve(strict=True), dest.resolve()
+    if source.is_relative_to(target) or target.is_relative_to(source):
+        raise ValueError(f"Overlapping paths: {src} and {dest}")
+    if os.path.lexists(dest):
+        checked_directory(dest)
+def sync_copy(src: Path, dest: Path, log_func=None):
+    validate_copy(src, dest)
+    expected = manifest(src)
+    token = datetime.now().strftime('%Y%m%d-%H%M%S-') + uuid.uuid4().hex
+    stage = dest.with_name(f"{dest.name}.incoming-{token}")
+    previous = dest.with_name(f"{dest.name}.prev-{token}")
+    dest.parent.mkdir(exist_ok=True, parents=True)
+    moved = False
     try:
-        with open(file_path, "rb") as f:
-            while chunk := f.read(chunk_size):
-                h.update(chunk)
-        return h.hexdigest()
-    except Exception as e:
-        return None
-
+        if expected['.'] is None:
+            shutil.copytree(src, stage, symlinks=True)
+        else:
+            shutil.copy2(src, stage, follow_symlinks=False)
+        if manifest(stage) != expected or manifest(src) != expected:
+            raise OSError(f"Verification failed: {src} -> {dest}")
+        if os.path.lexists(dest):
+            dest.rename(previous)
+            moved = True
+        try:
+            stage.rename(dest)
+        except BaseException:
+            if moved:
+                try:
+                    previous.rename(dest)
+                except OSError as error:
+                    raise OSError(f"Rollback failed. Original retained at {previous}") from error
+            raise
+    finally:
+        if stage.is_symlink() or stage.is_file():
+            stage.unlink()
+        elif stage.exists():
+            shutil.rmtree(stage)
+    if log_func:
+        log_func(f"Verified: {src} -> {dest}")
+        if moved:
+            log_func(f"Original retained for recovery: {previous}")
 # --- Config Management ---
 def load_config(config_file, default_config=None):
     """Load configuration from JSON file with fallback to defaults"""

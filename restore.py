@@ -5,7 +5,10 @@ Restores data exported by migrate.py
 Features: GUI, sync, network, Chrome, AD, AI reporting
 """
 
+import os
+import re
 import subprocess
+import sys
 import tempfile
 import urllib.request
 from tkinter import *
@@ -13,24 +16,26 @@ from tkinter import ttk, messagebox, filedialog
 from pathlib import Path
 from common import (
     get_script_dir, setup_directories, setup_logging, create_log_function,
-    sync_copy, calculate_sha256, load_config, save_config, IS_WINDOWS, IS_MAC
+    checked_directory, validate_copy, sync_copy, calculate_sha256, load_config, save_config, IS_WINDOWS, IS_MAC
 )
 
 # --- Setup ---
 SCRIPT_DIR = get_script_dir()
-DATA_DIR, LOGS_DIR, REPORTS_DIR = setup_directories(SCRIPT_DIR)
+DATA_DIR = SCRIPT_DIR / "Data"
 CONFIG_FILE = SCRIPT_DIR / "restore_config.json"
-log_path = setup_logging(LOGS_DIR, "restore")
+
 
 # Initialize log function (will be updated when GUI is created)
 log = None
-config = load_restore_config()
+
 DATA_ROOT = None
 
 # --- Config ---
 def load_restore_config():
     default_config = {"source_os": "", "items": {}}
     return load_config(CONFIG_FILE, default_config)
+
+config = load_restore_config()
 
 def save_restore_config():
     config["source_os"] = source_var.get()
@@ -47,11 +52,6 @@ def detect_source():
         return "Mac"
     return ""
 
-# --- Sync Copy ---
-def sync_copy_wrapper(src: Path, dest: Path):
-    """Wrapper for sync_copy to maintain compatibility with existing code"""
-    sync_copy(src, dest, log)
-
 # --- Integrity Verification ---
 def verify_all_files():
     log("Starting pre-restore integrity check...")
@@ -65,7 +65,9 @@ def verify_all_files():
         log(f"Found baseline for {len(expected_hashes)} files. Verifying...")
         passed = True
         for rel_path, expected in expected_hashes.items():
-            full_path = Path(DATA_ROOT) / rel_path
+            full_path = DATA_ROOT / rel_path.replace(chr(92), "/")
+            if not full_path.resolve().is_relative_to(DATA_ROOT.resolve()):
+                raise ValueError("Invalid baseline path")
             if not full_path.exists():
                 log(f"❌ Missing file: {rel_path}", "error")
                 passed = False
@@ -84,22 +86,19 @@ def verify_all_files():
             log("✅ All migrated files are intact.", "info")
         else:
             log("❌ One or more files are missing or corrupted!", "error")
-            if not messagebox.askyesno("Integrity Check Failed", "Files are corrupted. Continue anyway?"):
-                return False
         return passed
     except Exception as e:
         log(f"Verification failed: {e}", "error")
-        if not messagebox.askyesno("Error", "Verification failed. Continue anyway?"):
-            return False
-        return True
-
+        return False
 def verify_disk_image():
     image_dir = Path(DATA_ROOT) / "DiskImage"
     if not image_dir.exists():
         log("No disk image found. Skipping image verification.")
         return True
     verified = True
-    for img in image_dir.glob("*.img *.gz *.vhd *.vhdx *.dmg"):
+    for img in image_dir.iterdir():
+        if img.suffix.lower() not in {".img", ".gz", ".vhd", ".vhdx", ".dmg"}:
+            continue
         if not img.is_file():
             continue
         hash_file = img.with_suffix(img.suffix + ".sha256")
@@ -117,9 +116,6 @@ def verify_disk_image():
         else:
             log(f"❌ {img.name} — CORRUPTED!", "error")
             verified = False
-    if not verified:
-        if not messagebox.askyesno("Disk Image Corrupted", "One or more disk images are corrupted. Continue?"):
-            return False
     return verified
 
 # --- AI Summary Generator ---
@@ -257,149 +253,114 @@ def generate_report(is_export=False):
         return None
 
 # --- Restore Functions ---
-def restore_files():
-    if not item_vars["Files"].get() or not DATA_ROOT:
-        return
-    log("Restoring user files...")
-    src = Path(DATA_ROOT) / "UserFiles"
-    if not src.exists():
-        log("No UserFiles to restore.", "warning")
-        return
-    for item in src.iterdir():
-        if item.name in {'.', '..'}:
-            continue
-        sync_copy_wrapper(item, Path.home() / item.name)
-    log("User files restored.")
-
-def restore_appdata():
-    if not item_vars["AppData"].get() or not DATA_ROOT:
-        return
-    log("Restoring AppData / Preferences...")
-    try:
-        src = Path(DATA_ROOT)
-        home = Path.home()
-        if IS_WINDOWS and (src / "AppData").exists():
-            roaming = src / "AppData" / "Roaming"
-            local = src / "AppData" / "Local"
-            if roaming.exists(): sync_copy_wrapper(roaming, Path(os.environ["APPDATA"]))
-            if local.exists(): sync_copy_wrapper(local, Path(os.environ["LOCALAPPDATA"]))
-        elif IS_MAC and (src / "Preferences").exists():
-            plist_src = src / "Preferences"
-            plist_dest = home / "Library" / "Preferences"
-            for f in plist_src.iterdir():
-                if f.is_file() and f.suffix == '.plist':
-                    sync_copy_wrapper(f, plist_dest / f.name)
-        log("AppData / Preferences restored.")
-    except Exception as e:
-        log(f"AppData restore failed: {e}", "error")
-
-def restore_settings():
-    if not item_vars["Settings"].get() or not DATA_ROOT:
-        return
-    log("Restoring settings...")
-    try:
-        src = Path(DATA_ROOT)
-        if IS_WINDOWS and (src / "UserRegistry.reg").exists():
-            reg_file = src / "UserRegistry.reg"
-            subprocess.run(['reg', 'import', str(reg_file)], check=True, timeout=30)
-        elif IS_MAC and (src / "PlistSettings").exists():
-            plist_dir = src / "PlistSettings"
-            for f in plist_dir.glob("*.plist"):
-                dest = Path.home() / "Library" / "Preferences" / f.name
-                sync_copy_wrapper(f, dest)
-        log("Settings restored.")
-    except Exception as e:
-        log(f"Settings restore failed: {e}", "error")
-
-def restore_wallpaper():
-    if not item_vars["Wallpaper"].get() or not DATA_ROOT:
-        return
-    log("Applying wallpaper...")
-    try:
-        wp = Path(DATA_ROOT) / "Wallpaper.jpg"
-        if not wp.exists():
-            log("Wallpaper not found.", "warning")
+def recovery_name(path):
+    return re.search(r"\.(prev|incoming)-\d{8}-\d{6}-[a-f0-9]{32}$", path.name)
+def restore_plan(source, home, selected):
+    # Merge broad folders by file so unselected data and unrelated files survive.
+    actions = []
+    def copy(src, dest, whole=False):
+        if recovery_name(src):
             return
+        directory = checked_directory(src)
+        if not src.resolve().is_relative_to(source.resolve()):
+            raise ValueError(f"Source escapes migration data: {src}")
+        if dest.is_relative_to(home) and not dest.resolve().is_relative_to(home.resolve()):
+            raise ValueError(f"Redirected destination: {dest}")
+        validate_copy(src, dest)
+        if source.resolve().is_relative_to(dest.resolve()) or dest.resolve().is_relative_to(source.resolve()):
+            raise ValueError(f"Destination overlaps migration data: {dest}")
+        if dest.exists() and directory != dest.is_dir():
+            raise ValueError(f"File/directory conflict: {dest}")
+        if directory and not whole:
+            children = list(src.iterdir())
+            for child in children:
+                copy(child, dest / child.name)
+            if children or dest.exists():
+                return
+        mode = "Replace (keep .prev-*)" if dest.exists() else "Create"
+        actions.append((f"{mode}: {src} -> {dest}", apply_copy, (src, dest)))
+    def command(description, *args):
+        actions.append((description, run_command, args))
+    if selected & {"Files", "Desktop"}:
+        folder = source / "UserFiles"
+        if folder.exists() and checked_directory(folder):
+            for item in folder.iterdir():
+                name = item.name.casefold()
+                if name in {"appdata", "library", "local settings"}:
+                    continue
+                if ("Desktop" if name == "desktop" else "Files") in selected:
+                    copy(item, home / item.name)
+    if "AppData" in selected and IS_WINDOWS:
+        for name, key in (("Roaming", "APPDATA"), ("Local", "LOCALAPPDATA")):
+            folder = source / "AppData" / name
+            if folder.exists() and checked_directory(folder):
+                for item in folder.iterdir():
+                    dest = Path(os.environ[key]) / item.name
+                    if item.name.casefold() == "microsoft" and checked_directory(item):
+                        for child in item.iterdir():
+                            if child.name.casefold() not in {"outlook", "windows"}:
+                                copy(child, dest / child.name)
+                    else:
+                        copy(item, dest)
+    if IS_MAC:
+        for key, name in (("AppData", "Preferences"), ("Settings", "PlistSettings")):
+            if key in selected:
+                for plist in (source / name).glob("*.plist"):
+                    if not recovery_name(plist):
+                        copy(plist, home / "Library" / "Preferences" / plist.name)
+    registry = source / "UserRegistry.reg"
+    if "Settings" in selected and IS_WINDOWS and registry.is_file():
+        command(f"Import {registry} into Windows registry", "reg", "import", str(registry))
+    wallpaper = source / "Wallpaper.jpg"
+    if "Wallpaper" in selected and wallpaper.is_file():
         if IS_WINDOWS:
-            dest_dir = Path(os.environ["LOCALAPPDATA"]) / "Microsoft" / "Windows" / "Themes"
-            dest_dir.mkdir(exist_ok=True)
-            dest = dest_dir / "TranscodedWallpaper"
-            shutil.copy2(wp, dest)
-            subprocess.run(['reg', 'add', 'HKCU\\Control Panel\\Desktop', '/v', 'Wallpaper', '/t', 'REG_SZ', '/d', str(dest), '/f'])
-            subprocess.run(['rundll32.exe', 'user32.dll,UpdatePerUserSystemParameters'])
+            dest = Path(os.environ["LOCALAPPDATA"]) / "Microsoft/Windows/Themes/TranscodedWallpaper"
+            copy(wallpaper, dest)
+            command(f"Set HKCU desktop wallpaper to {dest}", "reg", "add", r"HKCU\Control Panel\Desktop",
+                    "/v", "Wallpaper", "/t", "REG_SZ", "/d", str(dest), "/f")
+            command("Refresh desktop", "rundll32.exe", "user32.dll,UpdatePerUserSystemParameters")
         elif IS_MAC:
-            pic_dir = Path.home() / "Pictures"
-            pic_dir.mkdir(exist_ok=True)
-            dest = pic_dir / "Migrated-Wallpaper.jpg"
-            shutil.copy2(wp, dest)
-            script = f'tell application "Finder" to set desktop picture to POSIX file "{dest}"'
-            subprocess.run(['osascript', '-e', script], check=True)
-        log("Wallpaper applied.")
-    except Exception as e:
-        log(f"Wallpaper failed: {e}", "error")
+            dest = home / "Pictures/Migrated-Wallpaper.jpg"
+            copy(wallpaper, dest)
+            command(f"Set Finder desktop picture to {dest}", "osascript", "-e",
+                    'on run argv\ntell application "Finder" to set desktop picture to POSIX file (item 1 of argv)\nend run', str(dest))
+    if "Mail" in selected:
+        if IS_WINDOWS and (source / "OutlookData").is_dir():
+            copy(source / "OutlookData", Path(os.environ["LOCALAPPDATA"]) / "Microsoft/Outlook", whole=True)
+        elif IS_MAC and (source / "MailData").is_dir():
+            copy(source / "MailData", home / "Library/Containers/com.apple.mail/Data", whole=True)
+    if "WiFi" in selected:
+        if IS_WINDOWS:
+            for xml in (source / "WiFiProfiles").glob("*.xml"):
+                command(f"Import {xml} for all Windows users", "netsh", "wlan", "add", "profile", f"filename={xml}", "user=all")
+        elif IS_MAC and (source / "WiFiProfiles.txt").is_file():
+            profiles = source / "WiFiProfiles.txt"
+            command(f"Import {profiles} into network settings", "networksetup", "-import", str(profiles))
+    if "Network" in selected:
+        hosts = source / "Network/hosts"
+        if hosts.is_file():
+            copy(hosts, Path("C:/Windows/System32/drivers/etc/hosts" if IS_WINDOWS else "/etc/hosts"))
+        drives = source / "Network/MappedDrives.txt"
+        if drives.is_file():
+            for share in re.findall(r'\\\\\S+' if IS_WINDOWS else r'smb://\S+', drives.read_text())[:3]:
+                if IS_WINDOWS:
+                    command(f"Map {share} to Z:", "net", "use", "Z:", share, "/persistent:yes")
+                elif IS_MAC:
+                    command(f"Mount {share} in Finder", "open", share)
+    if "Chrome" in selected:
+        target = Path(os.environ["PROGRAMFILES"]) / "Google/Chrome/Application/chrome.exe" if IS_WINDOWS else Path("/Applications/Google Chrome.app")
+        if not target.exists():
+            actions.append((f"Install Chrome from Assets or Google via temporary storage -> {target}", install_chrome, ()))
+    profile = source / "ActiveDirectory/AD_Profile.txt"
+    if "AD" in selected and IS_WINDOWS and profile.is_file():
+        actions.append((f"Join this computer to the domain in {profile}", join_domain, ()))
+    return actions
+def apply_copy(src, dest):
+    sync_copy(src, dest, log)
 
-def restore_wifi():
-    if not item_vars["WiFi"].get() or not DATA_ROOT:
-        return
-    log("Importing Wi-Fi profiles...")
-    try:
-        src = Path(DATA_ROOT)
-        if IS_WINDOWS and (src / "WiFiProfiles").exists():
-            for xml in (src / "WiFiProfiles").glob("*.xml"):
-                subprocess.run(['netsh', 'wlan', 'add', 'profile', f'filename="{xml}"', 'user=all'], timeout=10)
-        elif IS_MAC and (src / "WiFiProfiles.txt").exists():
-            subprocess.run(['networksetup', '-import', str(src / "WiFiProfiles.txt")], timeout=10)
-        log("Wi-Fi profiles imported.")
-    except Exception as e:
-        log(f"Wi-Fi import failed: {e}", "error")
 
-def restore_mail():
-    if not item_vars["Mail"].get() or not DATA_ROOT:
-        return
-    log("Restoring mail data...")
-    try:
-        src = Path(DATA_ROOT)
-        if IS_WINDOWS and (src / "OutlookData").exists():
-            sync_copy_wrapper(src / "OutlookData", Path(os.environ["LOCALAPPDATA"]) / "Microsoft" / "Outlook")
-        elif IS_MAC and (src / "MailData").exists():
-            sync_copy_wrapper(src / "MailData", Path.home() / "Library" / "Containers" / "com.apple.mail" / "Data")
-        log("Mail data restored.")
-    except Exception as e:
-        log(f"Mail restore failed: {e}", "error")
-
-def restore_network():
-    if not item_vars["Network"].get() or not DATA_ROOT:
-        return
-    log("Applying network settings...")
-    net_dir = Path(DATA_ROOT) / "Network"
-    if not net_dir.exists():
-        log("No network data to apply.", "warning")
-        return
-    try:
-        hosts_src = net_dir / "hosts"
-        if hosts_src.exists():
-            if IS_WINDOWS:
-                shutil.copy2(hosts_src, Path("C:/Windows/System32/drivers/etc/hosts"))
-            elif IS_MAC:
-                subprocess.run(['sudo', 'cp', str(hosts_src), '/etc/hosts'], check=True)
-            log("Hosts file applied.")
-        drives_file = net_dir / "MappedDrives.txt"
-        if drives_file.exists():
-            content = drives_file.read_text()
-            if IS_WINDOWS:
-                import re
-                shares = re.findall(r'(\\\\[^ \n]+)', content)
-                for share in shares[:3]:
-                    subprocess.run(['net', 'use', 'Z:', share, '/persistent:yes'], timeout=10, shell=True)
-            elif IS_MAC:
-                import re
-                mounts = re.findall(r'(smb://[^\s]+)', content)
-                for m in mounts[:3]:
-                    subprocess.run(['open', m], timeout=10)
-            log("Mapped drives restored.")
-    except Exception as e:
-        log(f"Network restore failed: {e}", "error")
-
+def run_command(*args):
+    subprocess.run(args, check=True, timeout=30)
 def install_chrome():
     if not item_vars["Chrome"].get():
         return
@@ -436,14 +397,15 @@ def install_chrome():
             mount_point = Path("/Volumes/Google Chrome")
             subprocess.run(['hdiutil', 'attach', str(dmg), '-mountpoint', str(mount_point), '-quiet'], check=True, timeout=30)
             app_src = mount_point / "Google Chrome.app"
-            if app_src.exists():
-                shutil.copytree(app_src, "/Applications/Google Chrome.app", symlinks=True)
-            subprocess.run(['hdiutil', 'detach', str(mount_point), '-quiet'], timeout=10)
+            try:
+                sync_copy(app_src, chrome_path, log)
+            finally:
+                subprocess.run(['hdiutil', 'detach', str(mount_point), '-quiet'], check=True, timeout=10)
             if "temp" in str(dmg):
                 dmg.unlink()
         log("✅ Chrome installed.")
     except Exception as e:
-        log(f"Chrome install failed: {e}", "error")
+        raise RuntimeError(f"Chrome install failed: {e}") from e
 
 def join_domain():
     if not item_vars["AD"].get():
@@ -500,135 +462,149 @@ def join_domain():
             if result.returncode == 0:
                 log(f"✅ Joined domain: {domain}. Reboot to apply.")
             else:
-                log(f"Domain join failed: {result.stderr}", "error")
+                raise RuntimeError("Domain join failed")
     except Exception as e:
-        log(f"Domain join failed: {e}", "error")
+        raise RuntimeError(f"Domain join failed: {e}") from e
 
 # --- Start Restore ---
 def start_restore():
-    save_restore_config()
-    global DATA_ROOT
-    if not DATA_ROOT:
-        DATA_ROOT = DATA_DIR / source_var.get()
-    if not DATA_ROOT.exists():
-        log("Selected source folder does not exist!", "error")
-        messagebox.showerror("Error", "Source folder not found!")
-        return
-    log("Starting pre-restore integrity verification...")
-    if not verify_all_files():
-        return
-    if not verify_disk_image():
-        return
-    log("✅ Integrity verification passed. Starting restore...")
+    global DATA_ROOT, LOGS_DIR, REPORTS_DIR, log_path, log
+    source = DATA_ROOT or DATA_DIR / source_var.get()
     try:
-        restore_files()
-        restore_appdata()
-        restore_settings()
-        restore_wallpaper()
-        restore_wifi()
-        restore_mail()
-        restore_network()
-        install_chrome()
-        join_domain()
-        log("✅ Restore completed! Please restart.", "info")
+        if not source.is_dir():
+            raise FileNotFoundError(source)
+        selected = {key for key, var in item_vars.items() if var.get()}
+        actions = restore_plan(source, Path.home(), selected)
+        log(f"Plan from {source} (Files excludes Desktop, AppData and Library):")
+        for description, _, _ in actions:
+            log(description)
+        if not actions:
+            log("No matching data selected. Nothing changed.")
+            return
+        log(f"Also save {CONFIG_FILE}, a log under {SCRIPT_DIR / 'Logs'} and report under {SCRIPT_DIR / 'Reports'}.")
+        if dry_run.get():
+            log("Dry run only. Nothing changed.")
+            return
+        if not messagebox.askyesno("Confirm restore", f"Apply {len(actions)} actions from {source}?\n"
+                                   "Review the log first. Replacements retain .prev-* backups. "
+                                   "Earlier actions and system changes are not rolled back on failure.", default="no"):
+            return
+        dry_run.set(True)
+        DATA_ROOT = source
+        if not verify_all_files() or not verify_disk_image():
+            raise ValueError("Integrity verification failed")
+        _, LOGS_DIR, REPORTS_DIR = setup_directories(SCRIPT_DIR)
+        log_path = setup_logging(LOGS_DIR, "restore")
+        log = create_log_function(text_widget, root)
+        save_restore_config()
+        for description, action, args in actions:
+            log(description)
+            action(*args)
         report = generate_report(is_export=False)
         messagebox.showinfo("Success", f"Restore complete!\nReport: {report}\nRestart recommended.")
     except Exception as e:
         log(f"Restore failed: {e}", "error")
         messagebox.showerror("Error", f"Restore failed: {e}")
+    finally:
+        log = create_log_function(text_widget, root, persist=False)
 
 # --- GUI ---
-root = Tk()
-root.title("Restore Tool [Import]")
-root.geometry("1000x700")
-root.resizable(True, True)
+if __name__ == "__main__":
+    root = Tk()
+    root.title("Restore Tool [Import]")
+    root.geometry("1000x700")
+    root.resizable(True, True)
 
-# Configure grid
-root.grid_columnconfigure(0, weight=1)
-root.grid_columnconfigure(1, weight=2)
-root.grid_rowconfigure(0, weight=0)
-root.grid_rowconfigure(1, weight=1)
+    # Configure grid
+    root.grid_columnconfigure(0, weight=1)
+    root.grid_columnconfigure(1, weight=2)
+    root.grid_rowconfigure(0, weight=0)
+    root.grid_rowconfigure(1, weight=1)
 
-# --- Title ---
-Label(root, text="Universal Restore Tool", font=("Helvetica", 16, "bold")).grid(row=0, column=0, columnspan=2, pady=10, sticky="ew")
+    # --- Title ---
+    Label(root, text="Universal Restore Tool", font=("Helvetica", 16, "bold")).grid(row=0, column=0, columnspan=2, pady=10, sticky="ew")
 
-# --- Main Frame ---
-main_frame = Frame(root)
-main_frame.grid(row=1, column=0, columnspan=2, padx=20, pady=10, sticky="nsew")
-main_frame.grid_columnconfigure(0, weight=1)
-main_frame.grid_columnconfigure(1, weight=2)
-main_frame.grid_rowconfigure(0, weight=1)
+    # --- Main Frame ---
+    main_frame = Frame(root)
+    main_frame.grid(row=1, column=0, columnspan=2, padx=20, pady=10, sticky="nsew")
+    main_frame.grid_columnconfigure(0, weight=1)
+    main_frame.grid_columnconfigure(1, weight=2)
+    main_frame.grid_rowconfigure(0, weight=1)
 
-# --- Left Panel ---
-left_frame = LabelFrame(main_frame, text=" Configuration ", padx=10, pady=10)
-left_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
+    # --- Left Panel ---
+    left_frame = LabelFrame(main_frame, text=" Configuration ", padx=10, pady=10)
+    left_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
 
-# Auto-detect
-detected = detect_source()
-Label(left_frame, text=f"Auto-detected: {detected or 'None'}", fg="green" if detected else "red").grid(row=0, column=0, columnspan=3, sticky=W, pady=(0,10))
+    # Auto-detect
+    detected = detect_source()
+    Label(left_frame, text=f"Auto-detected: {detected or 'None'}", fg="green" if detected else "red").grid(row=0, column=0, columnspan=3, sticky=W, pady=(0,10))
 
-# Source Selection
-Label(left_frame, text="Source System", font=("Helvetica", 10, "bold")).grid(row=1, column=0, columnspan=2, sticky=W, pady=(0,5))
-source_var = StringVar(value=detected or "Windows")
-Radiobutton(left_frame, text="Windows", variable=source_var, value="Windows").grid(row=2, column=0, sticky=W)
-Radiobutton(left_frame, text="macOS", variable=source_var, value="Mac").grid(row=3, column=0, sticky=W)
+    # Source Selection
+    Label(left_frame, text="Source System", font=("Helvetica", 10, "bold")).grid(row=1, column=0, columnspan=2, sticky=W, pady=(0,5))
+    source_var = StringVar(value=detected or "Windows")
+    Radiobutton(left_frame, text="Windows", variable=source_var, value="Windows").grid(row=2, column=0, sticky=W)
+    Radiobutton(left_frame, text="macOS", variable=source_var, value="Mac").grid(row=3, column=0, sticky=W)
 
-def select_custom():
-    path = filedialog.askdirectory(title="Select Migration Data Folder")
-    if path:
-        p = Path(path)
-        if "Windows" in str(p):
-            source_var.set("Windows")
-        elif "Mac" in str(p):
-            source_var.set("Mac")
-        global DATA_ROOT
-        DATA_ROOT = p
-        log(f"Custom source: {p}")
+    source_var.trace_add("write", lambda *_: setattr(sys.modules[__name__], "DATA_ROOT", None))
 
-Button(left_frame, text="Browse Folder", command=select_custom).grid(row=4, column=0, pady=5, sticky=W)
-Button(left_frame, text="Apply Selection", command=lambda: setattr(sys.modules[__name__], 'DATA_ROOT', DATA_DIR / source_var.get())).grid(row=5, column=0, columnspan=3, pady=10, sticky=W)
+    def select_custom():
+        path = filedialog.askdirectory(title="Select Migration Data Folder")
+        if path:
+            p = Path(path)
+            if "Windows" in str(p):
+                source_var.set("Windows")
+            elif "Mac" in str(p):
+                source_var.set("Mac")
+            global DATA_ROOT
+            DATA_ROOT = p
+            log(f"Custom source: {p}")
 
-# Items to Restore
-Label(left_frame, text="Items to Restore", font=("Helvetica", 10, "bold")).grid(row=6, column=0, columnspan=2, sticky=W, pady=(10,5))
-item_vars = {
-    "Files": BooleanVar(value=True),
-    "AppData": BooleanVar(value=True),
-    "Settings": BooleanVar(value=True),
-    "Wallpaper": BooleanVar(value=True),
-    "WiFi": BooleanVar(value=True),
-    "Mail": BooleanVar(value=True),
-    "Network": BooleanVar(value=True),
-    "Chrome": BooleanVar(value=True),
-    "AD": BooleanVar(value=True),
-}
-for i, (key, var) in enumerate(item_vars.items(), start=7):
-    Checkbutton(left_frame, text=key.replace("Chrome", "Install Google Chrome").replace("AD", "Join Active Directory"), variable=var).grid(row=i, column=0, columnspan=2, sticky=W)
+    Button(left_frame, text="Browse Folder", command=select_custom).grid(row=4, column=0, pady=5, sticky=W)
+    Button(left_frame, text="Apply Selection", command=lambda: setattr(sys.modules[__name__], 'DATA_ROOT', DATA_DIR / source_var.get())).grid(row=5, column=0, columnspan=3, pady=10, sticky=W)
 
-# Start Button
-Button(left_frame, text="🚀 START RESTORE", command=start_restore,
-       bg="green", fg="white", font=("Helvetica", 11, "bold"), height=2).grid(row=len(item_vars)+8, column=0, columnspan=2, pady=(20,10), sticky=EW)
+    # Items to Restore
+    Label(left_frame, text="Items to Restore", font=("Helvetica", 10, "bold")).grid(row=6, column=0, columnspan=2, sticky=W, pady=(10,5))
+    item_vars = {
+        "Files": BooleanVar(value=True),
+        "Desktop": BooleanVar(value=False),
+        "AppData": BooleanVar(value=False),
+        "Settings": BooleanVar(value=False),
+        "Wallpaper": BooleanVar(value=False),
+        "WiFi": BooleanVar(value=False),
+        "Mail": BooleanVar(value=False),
+        "Network": BooleanVar(value=False),
+        "Chrome": BooleanVar(value=False),
+        "AD": BooleanVar(value=False),
+    }
+    for i, (key, var) in enumerate(item_vars.items(), start=7):
+        Checkbutton(left_frame, text=key.replace("Chrome", "Install Google Chrome").replace("AD", "Join Active Directory"), variable=var).grid(row=i, column=0, columnspan=2, sticky=W)
 
-# Exit Button
-Button(left_frame, text="Exit", command=root.quit, font=("Helvetica", 10)).grid(row=len(item_vars)+9, column=0, columnspan=2, pady=(0,0), sticky=EW)
+    dry_run = BooleanVar(value=True)
+    Checkbutton(left_frame, text="Dry run (preview only)", variable=dry_run).grid(row=len(item_vars)+7, column=0, sticky=W)
+    Button(left_frame, text="Preview / Restore", command=start_restore,
+           bg="green", fg="white", font=("Helvetica", 11, "bold"), height=2).grid(row=len(item_vars)+8, column=0, columnspan=2, pady=(20,10), sticky=EW)
 
-# --- Right Panel: Log Output ---
-right_frame = LabelFrame(main_frame, text=" Log Output ", padx=10, pady=10)
-right_frame.grid(row=0, column=1, sticky="nsew", padx=(5,0))
-right_frame.grid_rowconfigure(0, weight=1)
-right_frame.grid_columnconfigure(0, weight=1)
+    # Exit Button
+    Button(left_frame, text="Exit", command=root.quit, font=("Helvetica", 10)).grid(row=len(item_vars)+9, column=0, columnspan=2, pady=(0,0), sticky=EW)
 
-scrollbar = Scrollbar(right_frame)
-scrollbar.grid(row=0, column=1, sticky=NS)
+    # --- Right Panel: Log Output ---
+    right_frame = LabelFrame(main_frame, text=" Log Output ", padx=10, pady=10)
+    right_frame.grid(row=0, column=1, sticky="nsew", padx=(5,0))
+    right_frame.grid_rowconfigure(0, weight=1)
+    right_frame.grid_columnconfigure(0, weight=1)
 
-text_widget = Text(right_frame, yscrollcommand=scrollbar.set, state="disabled", font=("Courier", 9))
-text_widget.grid(row=0, column=0, sticky="nsew")
-scrollbar.config(command=text_widget.yview)
+    scrollbar = Scrollbar(right_frame)
+    scrollbar.grid(row=0, column=1, sticky=NS)
 
-# Initialize the log function now that GUI is created
-log = create_log_function(text_widget, root)
+    text_widget = Text(right_frame, yscrollcommand=scrollbar.set, state="disabled", font=("Courier", 9))
+    text_widget.grid(row=0, column=0, sticky="nsew")
+    scrollbar.config(command=text_widget.yview)
 
-# Expand
-left_frame.grid_rowconfigure(len(item_vars)+10, weight=1)
-left_frame.grid_columnconfigure(0, weight=1)
+    # Initialize the log function now that GUI is created
+    log = create_log_function(text_widget, root, persist=False)
 
-root.mainloop()
+    # Expand
+    left_frame.grid_rowconfigure(len(item_vars)+10, weight=1)
+    left_frame.grid_columnconfigure(0, weight=1)
+
+    root.mainloop()
