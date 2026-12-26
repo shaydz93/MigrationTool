@@ -5,6 +5,7 @@ Supports: Windows, macOS
 Features: GUI, sync mode, network, Chrome, AD, imaging, reporting, AI summary
 """
 
+import os
 import subprocess
 import plistlib
 import tempfile
@@ -190,8 +191,7 @@ def export_files():
     log("Copying user files...")
     source = Path(source_entry.get())
     if not source.exists():
-        log("Source path does not exist!", "error")
-        return
+        raise FileNotFoundError(source)
     target = DATA_DIR / target_platform.get() / "UserFiles"
     target.mkdir(exist_ok=True, parents=True)
     for item in source.iterdir():
@@ -218,6 +218,7 @@ def export_appdata():
         log("AppData / Preferences saved.")
     except Exception as e:
         log(f"AppData backup failed: {e}", "error")
+        raise
 
 def export_registry():
     if not items["Registry"].get():
@@ -238,6 +239,7 @@ def export_registry():
         log("Settings exported.")
     except Exception as e:
         log(f"Registry export failed: {e}", "error")
+        raise
 
 def export_wallpaper():
     if not items["Wallpaper"].get():
@@ -259,10 +261,11 @@ def export_wallpaper():
                 if not wp_path.exists():
                     wp_path = None
         if wp_path and wp_path.exists():
-            shutil.copy2(wp_path, wp_dest)
+            sync_copy(wp_path, wp_dest, log)
             log("Wallpaper saved.")
     except Exception as e:
         log(f"Wallpaper save failed: {e}", "error")
+        raise
 
 def export_wifi():
     if not items["WiFi"].get():
@@ -280,6 +283,7 @@ def export_wifi():
         log("Wi-Fi exported.")
     except Exception as e:
         log(f"Wi-Fi export failed: {e}", "error")
+        raise
 
 def export_mail():
     if not items["Outlook"].get():
@@ -297,6 +301,7 @@ def export_mail():
         log("Mail data exported.")
     except Exception as e:
         log(f"Mail export failed: {e}", "error")
+        raise
 
 def export_apps():
     if not items["Apps"].get():
@@ -319,6 +324,7 @@ def export_apps():
         log("Apps list saved.")
     except Exception as e:
         log(f"Apps list failed: {e}", "error")
+        raise
 
 def export_network():
     if not items["Network"].get():
@@ -337,7 +343,7 @@ def export_network():
                 f.write(subprocess.getoutput('ipconfig /all'))
             hosts = Path("C:/Windows/System32/drivers/etc/hosts")
             if hosts.exists():
-                shutil.copy2(hosts, net_dir / "hosts")
+                sync_copy(hosts, net_dir / "hosts", log)
             with open(net_dir / "MappedDrives.txt", "w") as f:
                 f.write(subprocess.getoutput('net use'))
             with open(net_dir / "Proxy.txt", "w") as f:
@@ -350,7 +356,7 @@ def export_network():
                 f.write("Wi-Fi Info:\n" + subprocess.getoutput('networksetup -getinfo "Wi-Fi"'))
             hosts = Path("/etc/hosts")
             if hosts.exists():
-                shutil.copy2(hosts, net_dir / "hosts")
+                sync_copy(hosts, net_dir / "hosts", log)
             with open(net_dir / "MappedDrives.txt", "w") as f:
                 f.write(subprocess.getoutput('mount'))
             with open(net_dir / "Proxy.txt", "w") as f:
@@ -358,6 +364,7 @@ def export_network():
         log("Network settings exported.")
     except Exception as e:
         log(f"Network export failed: {e}", "error")
+        raise
 
 def export_ad_info():
     if not items["AD"].get():
@@ -381,6 +388,7 @@ def export_ad_info():
         log("Active Directory profile exported.")
     except Exception as e:
         log(f"AD export failed: {e}", "error")
+        raise
 
 def create_disk_image():
     if not items["DiskImage"].get():
@@ -434,17 +442,6 @@ def create_baseline_hashes():
     with open(baseline_file, 'w') as f:
         json.dump(hashes, f, indent=2)
     log(f"✅ Integrity baseline saved: {baseline_file}")
-
-def calculate_sha256(file_path, chunk_size=1 << 20):
-    h = hashlib.sha256()
-    try:
-        with open(file_path, "rb") as f:
-            while chunk := f.read(chunk_size):
-                h.update(chunk)
-        return h.hexdigest()
-    except Exception as e:
-        log(f"Read error: {e}", "error")
-        return None
 
 def start_migration():
     save_migration_config()
